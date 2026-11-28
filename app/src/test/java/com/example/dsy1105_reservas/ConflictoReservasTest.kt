@@ -3,6 +3,7 @@ package com.example.dsy1105_reservas
 import com.example.dsy1105_reservas.model.Ciclo
 import com.example.dsy1105_reservas.model.Espacio
 import com.example.dsy1105_reservas.model.EstadoSolicitud
+import com.example.dsy1105_reservas.model.ReglasSolicitud
 import com.example.dsy1105_reservas.model.SolicitudEspacio
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.DisplayName
@@ -13,6 +14,7 @@ import java.time.LocalTime
 @DisplayName("Pruebas de Detección de Conflicto de Horarios y Solicitudes")
 class ConflictoReservasTest {
 
+    /** Delegan en la regla real de la app (ReglasSolicitud), no en una copia. */
     private fun hayConflicto(
         solicitudes: List<SolicitudEspacio>,
         espacio: Espacio,
@@ -20,13 +22,7 @@ class ConflictoReservasTest {
         inicio: LocalTime,
         fin: LocalTime,
         excluirId: Long = -1
-    ): Boolean = solicitudes.any {
-        it.id != excluirId &&
-                it.estado == EstadoSolicitud.APROBADA &&
-                it.espacio == espacio &&
-                it.fecha == fecha &&
-                it.inicio.isBefore(fin) && inicio.isBefore(it.fin)
-    }
+    ): Boolean = ReglasSolicitud.hayConflicto(solicitudes, espacio, fecha, inicio, fin, excluirId)
 
     private val fecha = LocalDate.of(2026, 11, 25)
 

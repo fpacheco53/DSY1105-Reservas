@@ -89,6 +89,8 @@ fun LoginScreen(vm: TicketViewModel, innerPadding: PaddingValues, onIrARegistro:
                 enter = fadeIn(tween(600)) + scaleIn(initialScale = 0.9f, animationSpec = tween(600))
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    LogoMpaz(120.dp)
+                    Spacer(Modifier.height(8.dp))
                     Text(
                         "MPAZ Ticket",
                         style = MaterialTheme.typography.headlineMedium,

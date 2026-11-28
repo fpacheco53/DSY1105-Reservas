@@ -8,13 +8,16 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.dsy1105_reservas.data.AlmacenArchivos
 import com.example.dsy1105_reservas.data.ApiClient
+import com.example.dsy1105_reservas.data.ApiExterna
+import com.example.dsy1105_reservas.data.ModoTema
+import com.example.dsy1105_reservas.data.Preferencias
 import com.example.dsy1105_reservas.model.Archivo
 import com.example.dsy1105_reservas.model.Ciclo
-import com.example.dsy1105_reservas.model.EstadoSolicitud
+import com.example.dsy1105_reservas.model.ClimaDia
 import com.example.dsy1105_reservas.model.Espacio
 import com.example.dsy1105_reservas.model.Evento
-import com.example.dsy1105_reservas.model.HorarioEscolar
 import com.example.dsy1105_reservas.model.Prioridad
+import com.example.dsy1105_reservas.model.ReglasSolicitud
 import com.example.dsy1105_reservas.model.Requerimiento
 import com.example.dsy1105_reservas.model.Rol
 import com.example.dsy1105_reservas.model.SolicitudEspacio
@@ -28,7 +31,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalTime
 import java.util.UUID
@@ -40,6 +42,14 @@ sealed interface Sesion {
     data class Activa(val usuario: Usuario) : Sesion
 }
 
+/** Estado de la conexión con el backend (Spring Boot en Render) */
+sealed interface EstadoServidor {
+    data object Desconocido : EstadoServidor
+    data object Sincronizando : EstadoServidor
+    data class Conectado(val hora: LocalTime) : EstadoServidor
+    data class SinConexion(val motivo: String) : EstadoServidor
+}
+
 /** Error de validación al subir una foto */
 private class FotoInvalida(mensaje: String) : Exception(mensaje)
 
@@ -47,6 +57,7 @@ private class FotoInvalida(mensaje: String) : Exception(mensaje)
 class TicketViewModel(application: Application) : AndroidViewModel(application) {
 
     private val prefs = application.getSharedPreferences("mpaz_sesion", Context.MODE_PRIVATE)
+    private val ajustes = Preferencias(application)
 
     // ---- Sesión ----
 
@@ -79,12 +90,28 @@ class TicketViewModel(application: Application) : AndroidViewModel(application) 
         }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    // ---- Ajustes y conexión ----
+
+    val modoTema = MutableStateFlow(ajustes.modoTema)
+    val estadoServidor = MutableStateFlow<EstadoServidor>(EstadoServidor.Desconocido)
+
+    // ---- APIs externas ----
+
+    val feriados = MutableStateFlow<Map<LocalDate, String>>(emptyMap())
+    val clima = MutableStateFlow<Map<LocalDate, ClimaDia>>(emptyMap())
+
     init {
         viewModelScope.launch {
             val usuario = leerUsuarioGuardado()
             sesion.value = if (usuario != null) Sesion.Activa(usuario) else Sesion.SinSesion
-            if (usuario != null) sincronizarTodo()
+            if (usuario != null) sincronizarAhora()
         }
+        viewModelScope.launch { cargarDatosExternos() }
+    }
+
+    fun cambiarTema(modo: ModoTema) {
+        ajustes.modoTema = modo
+        modoTema.value = modo
     }
 
     private fun guardarUsuario(usuario: Usuario) {
@@ -106,18 +133,49 @@ class TicketViewModel(application: Application) : AndroidViewModel(application) 
         return Usuario(id = id, nombre = nombre, correo = correo, rol = rol, sal = "", hashClave = "")
     }
 
-    fun sincronizarTodo() {
+    // ---- Sincronización con el backend ----
+
+    fun sincronizar() {
+        viewModelScope.launch { sincronizarAhora() }
+    }
+
+    /** Descarga las cuatro listas y actualiza el estado de conexión */
+    private suspend fun sincronizarAhora() {
+        estadoServidor.value = EstadoServidor.Sincronizando
+        var error: String? = null
+        ApiClient.listarEventos().onSuccess { _eventos.value = it }.onFailure { error = it.message }
+        ApiClient.listarRequerimientosPendientes().onSuccess { _requerimientos.value = it }.onFailure { error = it.message }
+        ApiClient.listarSolicitudes().onSuccess { _solicitudes.value = it }.onFailure { error = it.message }
+        ApiClient.listarArchivos().onSuccess { _archivos.value = it }.onFailure { error = it.message }
+        estadoServidor.value = error?.let { EstadoServidor.SinConexion(it) } ?: EstadoServidor.Conectado(LocalTime.now())
+    }
+
+    /** Ejecuta una llamada al backend, luego refresca las listas. onResultado recibe un error o null */
+    private fun <T> conServidor(onResultado: (String?) -> Unit, llamada: suspend () -> Result<T>) {
         viewModelScope.launch {
-            ApiClient.listarEventos().onSuccess { _eventos.value = it }
-            ApiClient.listarRequerimientosPendientes().onSuccess { _requerimientos.value = it }
-            ApiClient.listarSolicitudes().onSuccess { _solicitudes.value = it }
-            ApiClient.listarArchivos().onSuccess { _archivos.value = it }
+            llamada().fold(
+                onSuccess = {
+                    sincronizarAhora()
+                    onResultado(null)
+                },
+                onFailure = { onResultado(it.message ?: "No se pudo completar la operación.") }
+            )
         }
+    }
+
+    // ---- Feriados y clima (APIs externas) ----
+
+    private suspend fun cargarDatosExternos() {
+        val anio = LocalDate.now().year
+        val mapa = LinkedHashMap<LocalDate, String>()
+        for (a in listOf(anio, anio + 1)) ApiExterna.feriados(a).onSuccess { mapa.putAll(it) }
+        feriados.value = mapa
+        ApiExterna.clima().onSuccess { clima.value = it }
     }
 
     // ---- Autenticación ----
 
-    /** Mensaje de error o null si la cuenta ya se creo */
+    /** onResultado recibe un mensaje de error o null si la cuenta ya se creo */
     fun registrar(nombre: String, correo: String, clave: String, rol: Rol, onResultado: (String?) -> Unit) {
         if (rol == Rol.ADMINISTRADOR) {
             onResultado("Las cuentas de administrador las crea el colegio.")
@@ -135,7 +193,7 @@ class TicketViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** Mensaje de error o null si la sesion ya se inicio */
+    /** onResultado recibe un mensaje de error o null si la sesion ya se inicio */
     fun iniciarSesion(correo: String, clave: String, onResultado: (String?) -> Unit) {
         viewModelScope.launch {
             val res = ApiClient.login(correo.trim().lowercase(), clave)
@@ -144,8 +202,8 @@ class TicketViewModel(application: Application) : AndroidViewModel(application) 
                     guardarUsuario(usuario)
                     avisoLogin.value = null
                     sesion.value = Sesion.Activa(usuario)
-                    sincronizarTodo()
                     onResultado(null)
+                    sincronizarAhora()
                 },
                 onFailure = { onResultado(it.message ?: "Correo o contraseña incorrectos.") }
             )
@@ -155,6 +213,7 @@ class TicketViewModel(application: Application) : AndroidViewModel(application) 
     fun cerrarSesion() {
         prefs.edit().clear().apply()
         sesion.value = Sesion.SinSesion
+        estadoServidor.value = EstadoServidor.Desconocido
         _eventos.value = emptyList()
         _requerimientos.value = emptyList()
         _solicitudes.value = emptyList()
@@ -163,33 +222,33 @@ class TicketViewModel(application: Application) : AndroidViewModel(application) 
 
     // ---- Eventos y requerimientos ----
 
-    fun registrarEvento(titulo: String, descripcion: String, fecha: LocalDate, prioridad: Prioridad, responsable: String) {
-        val usuario = usuarioActual ?: return
-        viewModelScope.launch {
+    fun registrarEvento(
+        titulo: String,
+        descripcion: String,
+        fecha: LocalDate,
+        prioridad: Prioridad,
+        responsable: String,
+        onResultado: (String?) -> Unit
+    ) {
+        val usuario = usuarioActual ?: return onResultado("Debes iniciar sesión.")
+        conServidor(onResultado) {
             ApiClient.crearEvento(titulo.trim(), descripcion.trim(), fecha, prioridad, usuario.id)
-                .onSuccess { ApiClient.listarEventos().onSuccess { _eventos.value = it } }
         }
     }
 
     fun agregarRequerimiento(titulo: String, descripcion: String, prioridad: Prioridad, encargado: String) {
         val usuario = usuarioActual ?: return
-        viewModelScope.launch {
-            ApiClient.crearRequerimiento(titulo.trim(), descripcion.trim(), prioridad, usuario.id)
-                .onSuccess { ApiClient.listarRequerimientosPendientes().onSuccess { _requerimientos.value = it } }
-        }
+        conServidor({}) { ApiClient.crearRequerimiento(titulo.trim(), descripcion.trim(), prioridad, usuario.id) }
     }
 
     fun alternarRequerimiento(id: Long) {
         val actual = requerimientos.value.firstOrNull { it.id == id } ?: return
-        viewModelScope.launch {
-            ApiClient.marcarRequerimiento(id, !actual.completado)
-                .onSuccess { ApiClient.listarRequerimientosPendientes().onSuccess { _requerimientos.value = it } }
-        }
+        conServidor({}) { ApiClient.marcarRequerimiento(id, !actual.completado) }
     }
 
     // ---- Solicitud de espacios ----
 
-    /** Mensaje de error o null si la solicitud se registro como pendiente */
+    /** onResultado recibe un mensaje de error o null si la solicitud se registro como pendiente */
     fun enviarSolicitud(
         espacio: Espacio,
         solicitante: String,
@@ -198,54 +257,36 @@ class TicketViewModel(application: Application) : AndroidViewModel(application) 
         inicio: LocalTime?,
         fin: LocalTime?,
         motivo: String,
-        flexible: Boolean
-    ): String? {
-        val usuario = usuarioActual ?: return "Debes iniciar sesión para solicitar un espacio."
-        if (solicitante.isBlank()) return "Indica quién solicita el espacio."
-        if (motivo.isBlank()) return "Indica el motivo de la solicitud."
-        if (inicio == null || fin == null) return "Selecciona el horario."
-        if (!HorarioEscolar.esDiaHabil(fecha)) return "El colegio no funciona ese día."
-        if (!fin.isAfter(inicio)) return "La hora de término debe ser posterior al inicio."
-        if (!HorarioEscolar.dentroDeHorario(fecha.dayOfWeek, inicio, fin)) {
-            return "El horario queda fuera de la jornada o invade el almuerzo."
-        }
-        if (!flexible && Duration.between(inicio, fin).toMinutes() != HorarioEscolar.MINUTOS_BLOQUE) {
-            return "Las solicitudes en horario de clases deben ser de ${HorarioEscolar.MINUTOS_BLOQUE} minutos."
-        }
-        if (hayConflicto(espacio, fecha, inicio, fin)) {
-            return "El espacio ya tiene una solicitud aprobada que se cruza con ese horario."
-        }
-        viewModelScope.launch {
+        flexible: Boolean,
+        onResultado: (String?) -> Unit
+    ) {
+        val usuario = usuarioActual ?: return onResultado("Debes iniciar sesión para solicitar un espacio.")
+        val error = ReglasSolicitud.validar(
+            espacio, solicitante, fecha, inicio, fin, motivo, flexible, solicitudes.value, feriados.value
+        )
+        if (error != null) return onResultado(error)
+        if (inicio == null || fin == null) return onResultado("Selecciona el horario.")
+        conServidor(onResultado) {
             ApiClient.crearSolicitud(espacio, usuario.id, ciclo, fecha, inicio, fin, motivo.trim(), flexible)
-                .onSuccess { ApiClient.listarSolicitudes().onSuccess { _solicitudes.value = it } }
         }
-        return null
     }
 
-    /** Admin resuelve solicitudes. */
-    fun resolverSolicitud(id: Long, aprobar: Boolean): String? {
-        if (usuarioActual?.rol != Rol.ADMINISTRADOR) return "Solo el administrador puede resolver solicitudes."
-        val solicitud = solicitudes.value.firstOrNull { it.id == id } ?: return null
-        if (aprobar && hayConflicto(solicitud.espacio, solicitud.fecha, solicitud.inicio, solicitud.fin, excluirId = id)) {
-            return "No se puede aprobar: se cruza con otra solicitud aprobada."
+    /** Solo el administrador resuelve solicitudes */
+    fun resolverSolicitud(id: Long, aprobar: Boolean, onResultado: (String?) -> Unit) {
+        if (usuarioActual?.rol != Rol.ADMINISTRADOR) return onResultado("Solo el administrador puede resolver solicitudes.")
+        val solicitud = solicitudes.value.firstOrNull { it.id == id } ?: return onResultado(null)
+        if (aprobar && ReglasSolicitud.hayConflicto(
+                solicitudes.value, solicitud.espacio, solicitud.fecha, solicitud.inicio, solicitud.fin, excluirId = id
+            )
+        ) {
+            return onResultado("No se puede aprobar: se cruza con otra solicitud aprobada.")
         }
-        viewModelScope.launch {
-            val res = if (aprobar) ApiClient.aprobarSolicitud(id) else ApiClient.rechazarSolicitud(id)
-            res.onSuccess { ApiClient.listarSolicitudes().onSuccess { _solicitudes.value = it } }
+        conServidor(onResultado) {
+            if (aprobar) ApiClient.aprobarSolicitud(id) else ApiClient.rechazarSolicitud(id)
         }
-        return null
     }
 
-    private fun hayConflicto(espacio: Espacio, fecha: LocalDate, inicio: LocalTime, fin: LocalTime, excluirId: Long = -1): Boolean =
-        solicitudes.value.any {
-            it.id != excluirId &&
-                it.estado == EstadoSolicitud.APROBADA &&
-                it.espacio == espacio &&
-                it.fecha == fecha &&
-                it.inicio.isBefore(fin) && inicio.isBefore(it.fin)
-        }
-
-    // ---- Fotos ----
+// ---- Fotos ----
 
     /** Copia la foto a almacenamiento interno y registra datos en el backend */
     fun cargarFoto(uri: Uri, onResultado: (String?) -> Unit) {

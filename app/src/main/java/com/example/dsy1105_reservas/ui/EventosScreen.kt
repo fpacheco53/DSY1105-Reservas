@@ -53,6 +53,7 @@ fun EventosScreen(vm: TicketViewModel, innerPadding: PaddingValues) {
             ),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            item { AvisoServidor(vm) }
             if (eventos.isEmpty()) {
                 item { Text("Aún no hay eventos registrados. Usa el botón + para agregar el primero.") }
             }
@@ -98,6 +99,8 @@ private fun FormularioEvento(vm: TicketViewModel, onCerrar: () -> Unit) {
     var prioridad by remember { mutableStateOf(Prioridad.MEDIA) }
     var fecha by remember { mutableStateOf(LocalDate.now()) }
     var intento by remember { mutableStateOf(false) }
+    var enviando by remember { mutableStateOf(false) }
+    var errorServidor by remember { mutableStateOf<String?>(null) }
     val fechas = remember { List(30) { LocalDate.now().plusDays(it.toLong()) } }
 
     val errorTitulo = if (intento) Validaciones.obligatorio(titulo, "El título") else null
@@ -116,17 +119,22 @@ private fun FormularioEvento(vm: TicketViewModel, onCerrar: () -> Unit) {
                 CampoTexto(responsable, { responsable = it }, "Responsable", error = errorResponsable)
                 Selector("Fecha", fecha, fechas, { it.texto() }, { fecha = it }, Modifier.fillMaxWidth())
                 Selector("Prioridad", prioridad, Prioridad.entries, { it.etiqueta }, { prioridad = it }, Modifier.fillMaxWidth())
+                errorServidor?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         },
         confirmButton = {
-            TextButton(onClick = {
+            TextButton(enabled = !enviando, onClick = {
                 intento = true
                 if (Validaciones.obligatorio(titulo, "El título") != null ||
                     Validaciones.obligatorio(responsable, "El responsable") != null
                 ) return@TextButton
-                vm.registrarEvento(titulo, descripcion, fecha, prioridad, responsable)
-                onCerrar()
-            }) { Text("Guardar") }
+                enviando = true
+                errorServidor = null
+                vm.registrarEvento(titulo, descripcion, fecha, prioridad, responsable) { error ->
+                    enviando = false
+                    if (error == null) onCerrar() else errorServidor = error
+                }
+            }) { Text(if (enviando) "Guardando..." else "Guardar") }
         },
         dismissButton = { TextButton(onClick = onCerrar) { Text("Cancelar") } }
     )

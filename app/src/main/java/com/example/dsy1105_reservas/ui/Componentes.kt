@@ -1,7 +1,23 @@
 package com.example.dsy1105_reservas.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.runtime.collectAsState
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import com.example.dsy1105_reservas.EstadoServidor
+import com.example.dsy1105_reservas.R
+import com.example.dsy1105_reservas.TicketViewModel
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -163,6 +179,46 @@ fun <T> Selector(
                     }
                 )
             }
+        }
+    }
+}
+
+/** Logo del colegio sobre fondo blanco, para que se vea bien también en modo oscuro. */
+@Composable
+fun LogoMpaz(tamano: Dp, modifier: Modifier = Modifier) {
+    Image(
+        painter = painterResource(R.drawable.logo_mpaz),
+        contentDescription = "Logo Escuela Escritora Marcela Paz",
+        modifier = modifier
+            .size(tamano)
+            .clip(RoundedCornerShape(tamano / 6))
+            .background(Color.White)
+    )
+}
+
+/** Texto corto del estado de la conexión con los servidor. */
+fun EstadoServidor.texto(): String = when (this) {
+    EstadoServidor.Desconocido -> "Sin sincronizar"
+    EstadoServidor.Sincronizando -> "Sincronizando..."
+    is EstadoServidor.Conectado -> "Conectado a las ${hora.texto()}"
+    is EstadoServidor.SinConexion -> "Sin conexión"
+}
+
+/** Aviso que aparece solo cuando no hay conexión con los servidor. */
+@Composable
+fun AvisoServidor(vm: TicketViewModel, modifier: Modifier = Modifier) {
+    val estado by vm.estadoServidor.collectAsState()
+    AnimatedVisibility(visible = estado is EstadoServidor.SinConexion) {
+        Card(
+            modifier = modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+        ) {
+            Text(
+                "Sin conexión con el servidor. Se muestran los últimos datos descargados.",
+                modifier = Modifier.padding(12.dp),
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                style = MaterialTheme.typography.bodySmall
+            )
         }
     }
 }

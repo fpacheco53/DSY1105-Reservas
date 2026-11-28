@@ -47,6 +47,7 @@ fun AprobacionesScreen(vm: TicketViewModel, innerPadding: PaddingValues) {
         ),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        item { AvisoServidor(vm) }
         error?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
 
         item { Text("Pendientes (${pendientes.size})", style = MaterialTheme.typography.titleMedium) }
@@ -54,8 +55,8 @@ fun AprobacionesScreen(vm: TicketViewModel, innerPadding: PaddingValues) {
         items(pendientes, key = { it.id }) { s ->
             TarjetaSolicitud(s, Modifier.animateItem()) {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { error = vm.resolverSolicitud(s.id, true) }) { Text("Aprobar") }
-                    OutlinedButton(onClick = { error = vm.resolverSolicitud(s.id, false) }) { Text("Rechazar") }
+                    Button(onClick = { vm.resolverSolicitud(s.id, true) { error = it } }) { Text("Aprobar") }
+                    OutlinedButton(onClick = { vm.resolverSolicitud(s.id, false) { error = it } }) { Text("Rechazar") }
                 }
             }
         }
