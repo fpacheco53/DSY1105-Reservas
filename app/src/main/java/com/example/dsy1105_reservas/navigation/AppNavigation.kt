@@ -183,6 +183,8 @@ private fun Contenido(vm: TicketViewModel, usuario: Usuario?) {
     val scope = rememberCoroutineScope()
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(rememberTopAppBarState())
 
+    LaunchedEffect(usuario?.id) { drawerState.snapTo(DrawerValue.Closed) }
+
     ModalNavigationDrawer(
         drawerState = drawerState,
         gesturesEnabled = mostrarMarco,
