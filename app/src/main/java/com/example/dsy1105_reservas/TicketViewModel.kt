@@ -2,19 +2,26 @@ package com.example.dsy1105_reservas
 
 import android.app.Application
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.room.withTransaction
 import com.example.dsy1105_reservas.data.AlmacenArchivos
 import com.example.dsy1105_reservas.data.ApiClient
 import com.example.dsy1105_reservas.data.ApiExterna
 import com.example.dsy1105_reservas.data.ModoTema
+import com.example.dsy1105_reservas.data.MpazDatabase
+import com.example.dsy1105_reservas.data.Pendiente
 import com.example.dsy1105_reservas.data.Preferencias
+import com.example.dsy1105_reservas.data.SinConexionException
 import com.example.dsy1105_reservas.model.Archivo
 import com.example.dsy1105_reservas.model.Ciclo
 import com.example.dsy1105_reservas.model.ClimaDia
 import com.example.dsy1105_reservas.model.Espacio
+import com.example.dsy1105_reservas.model.EstadoSolicitud
 import com.example.dsy1105_reservas.model.Evento
 import com.example.dsy1105_reservas.model.Prioridad
 import com.example.dsy1105_reservas.model.ReglasSolicitud
@@ -22,14 +29,20 @@ import com.example.dsy1105_reservas.model.Requerimiento
 import com.example.dsy1105_reservas.model.Rol
 import com.example.dsy1105_reservas.model.SolicitudEspacio
 import com.example.dsy1105_reservas.model.Usuario
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.time.LocalDate
 import java.time.LocalTime
@@ -42,7 +55,7 @@ sealed interface Sesion {
     data class Activa(val usuario: Usuario) : Sesion
 }
 
-/** Estado de la conexión con el backend (Spring Boot en Render) */
+/** Estado de la conexión con el backend */
 sealed interface EstadoServidor {
     data object Desconocido : EstadoServidor
     data object Sincronizando : EstadoServidor
@@ -53,11 +66,31 @@ sealed interface EstadoServidor {
 /** Error de validación al subir una foto */
 private class FotoInvalida(mensaje: String) : Exception(mensaje)
 
-/** Estado central de la app */
+/** Resultado de intentar enviar una operación pendiente al servidor */
+private sealed interface Envio {
+    data object Enviada : Envio
+    data object SinRed : Envio
+    data class Rechazada(val mensaje: String) : Envio
+}
+
+/**
+ * Estado central de la app.
+ *
+ * Modo sin conexión: las pantallas leen de Room. Cada cambio se guarda en una cola de pendientes y se envía al servidor apenas hay conexión.
+ */
 class TicketViewModel(application: Application) : AndroidViewModel(application) {
 
+    private val db = MpazDatabase.obtener(application)
+    private val dao = db.dao()
     private val prefs = application.getSharedPreferences("mpaz_sesion", Context.MODE_PRIVATE)
     private val ajustes = Preferencias(application)
+
+    /** Una sola sincronización a la vez. */
+    private val mutexSync = Mutex()
+
+    /** Id temporal (negativo) */
+    private val idsRemotos = mutableMapOf<Long, Long>()
+    private var ultimoTemporal = 0L
 
     // ---- Sesión ----
 
@@ -67,38 +100,51 @@ class TicketViewModel(application: Application) : AndroidViewModel(application) 
     val usuarioActual: Usuario?
         get() = (sesion.value as? Sesion.Activa)?.usuario
 
-    // ---- Datos sincronizados con el backend ----
+    // ---- Datos (copia local en Room) ----
 
-    private val _eventos = MutableStateFlow<List<Evento>>(emptyList())
-    val eventos: StateFlow<List<Evento>> = _eventos
+    private fun <T> Flow<T>.comoEstado(inicial: T): StateFlow<T> =
+        stateIn(viewModelScope, SharingStarted.Eagerly, inicial)
 
-    private val _requerimientos = MutableStateFlow<List<Requerimiento>>(emptyList())
-    val requerimientos: StateFlow<List<Requerimiento>> = _requerimientos
+    val eventos = dao.eventos().comoEstado(emptyList())
+    val requerimientos = dao.requerimientos().comoEstado(emptyList())
+    val solicitudes = dao.solicitudes().comoEstado(emptyList())
 
-    private val _solicitudes = MutableStateFlow<List<SolicitudEspacio>>(emptyList())
-    val solicitudes: StateFlow<List<SolicitudEspacio>> = _solicitudes
-
-    private val _archivos = MutableStateFlow<List<Archivo>>(emptyList())
+    /** Cantidad de cambios hechos sin conexión que aún no llegan al servidor */
+    val pendientes = dao.contarPendientes().comoEstado(0)
 
     /** Admin ve todas las fotos, otros roles solo propias */
-    val archivos: StateFlow<List<Archivo>> = combine(_archivos, sesion) { lista, sesion ->
+    val archivos = combine(dao.archivos(), sesion) { lista, sesion ->
         val usuario = (sesion as? Sesion.Activa)?.usuario
         when {
             usuario == null -> emptyList()
             usuario.rol == Rol.ADMINISTRADOR -> lista
             else -> lista.filter { it.usuarioId == usuario.id }
         }
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.comoEstado(emptyList())
 
     // ---- Ajustes y conexión ----
 
     val modoTema = MutableStateFlow(ajustes.modoTema)
     val estadoServidor = MutableStateFlow<EstadoServidor>(EstadoServidor.Desconocido)
 
+    /** Cambios que el servidor no aceptó al sincronizar */
+    val avisos = MutableStateFlow<List<String>>(emptyList())
+
     // ---- APIs externas ----
 
     val feriados = MutableStateFlow<Map<LocalDate, String>>(emptyMap())
     val clima = MutableStateFlow<Map<LocalDate, ClimaDia>>(emptyMap())
+
+    // Cuando vuelve la red (por ejemplo al apagar el modo avión) se envían los cambios pendientes.
+    private val conectividad = application.getSystemService(ConnectivityManager::class.java)
+    private val callbackRed = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            viewModelScope.launch {
+                sincronizarAhora()
+                if (feriados.value.isEmpty() || clima.value.isEmpty()) cargarDatosExternos()
+            }
+        }
+    }
 
     init {
         viewModelScope.launch {
@@ -107,11 +153,21 @@ class TicketViewModel(application: Application) : AndroidViewModel(application) 
             if (usuario != null) sincronizarAhora()
         }
         viewModelScope.launch { cargarDatosExternos() }
+        runCatching { conectividad?.registerDefaultNetworkCallback(callbackRed) }
+    }
+
+    override fun onCleared() {
+        runCatching { conectividad?.unregisterNetworkCallback(callbackRed) }
+        super.onCleared()
     }
 
     fun cambiarTema(modo: ModoTema) {
         ajustes.modoTema = modo
         modoTema.value = modo
+    }
+
+    fun descartarAvisos() {
+        avisos.value = emptyList()
     }
 
     private fun guardarUsuario(usuario: Usuario) {
@@ -133,33 +189,183 @@ class TicketViewModel(application: Application) : AndroidViewModel(application) 
         return Usuario(id = id, nombre = nombre, correo = correo, rol = rol, sal = "", hashClave = "")
     }
 
-    // ---- Sincronización con el backend ----
+    // ---- Sincronización ----
 
     fun sincronizar() {
         viewModelScope.launch { sincronizarAhora() }
     }
 
-    /** Descarga las cuatro listas y actualiza el estado de conexión */
-    private suspend fun sincronizarAhora() {
-        estadoServidor.value = EstadoServidor.Sincronizando
-        var error: String? = null
-        ApiClient.listarEventos().onSuccess { _eventos.value = it }.onFailure { error = it.message }
-        ApiClient.listarRequerimientosPendientes().onSuccess { _requerimientos.value = it }.onFailure { error = it.message }
-        ApiClient.listarSolicitudes().onSuccess { _solicitudes.value = it }.onFailure { error = it.message }
-        ApiClient.listarArchivos().onSuccess { _archivos.value = it }.onFailure { error = it.message }
-        estadoServidor.value = error?.let { EstadoServidor.SinConexion(it) } ?: EstadoServidor.Conectado(LocalTime.now())
+    /**
+     * 1) Envía en orden las operaciones pendientes.
+     */
+    private suspend fun sincronizarAhora(): Map<Long, String> {
+        if (sesion.value !is Sesion.Activa) return emptyMap()
+        return mutexSync.withLock {
+            estadoServidor.value = EstadoServidor.Sincronizando
+            val errores = mutableMapOf<Long, String>()
+            var sinRed = false
+
+            for (p in dao.pendientes()) {
+                when (val envio = enviar(p)) {
+                    Envio.Enviada -> dao.quitarPendiente(p.id)
+                    Envio.SinRed -> {
+                        sinRed = true
+                        break
+                    }
+                    is Envio.Rechazada -> {
+                        dao.quitarPendiente(p.id)
+                        descartarLocal(p)
+                        errores[p.id] = envio.mensaje
+                        avisos.update { it + envio.mensaje }
+                    }
+                }
+            }
+
+            if (sinRed) {
+                estadoServidor.value = EstadoServidor.SinConexion("Sin conexión con el servidor.")
+            } else {
+                val eventosR = ApiClient.listarEventos()
+                val requerimientosR = ApiClient.listarRequerimientosPendientes()
+                val solicitudesR = ApiClient.listarSolicitudes()
+                val archivosR = ApiClient.listarArchivos()
+                val fallo = listOf(eventosR, requerimientosR, solicitudesR, archivosR).firstOrNull { it.isFailure }
+                if (fallo == null) {
+                    reemplazarCopiaLocal(
+                        eventosR.getOrThrow(),
+                        requerimientosR.getOrThrow(),
+                        solicitudesR.getOrThrow(),
+                        archivosR.getOrThrow()
+                    )
+                    estadoServidor.value = EstadoServidor.Conectado(LocalTime.now())
+                } else {
+                    estadoServidor.value = EstadoServidor.SinConexion(
+                        fallo.exceptionOrNull()?.message ?: "No se pudo sincronizar."
+                    )
+                }
+            }
+            errores
+        }
     }
 
-    /** Ejecuta una llamada al backend, luego refresca las listas. onResultado recibe un error o null */
-    private fun <T> conServidor(onResultado: (String?) -> Unit, llamada: suspend () -> Result<T>) {
-        viewModelScope.launch {
-            llamada().fold(
-                onSuccess = {
-                    sincronizarAhora()
-                    onResultado(null)
-                },
-                onFailure = { onResultado(it.message ?: "No se pudo completar la operación.") }
+    /**
+     * Reemplaza la copia local por lo que tiene el servidor.
+     */
+    private suspend fun reemplazarCopiaLocal(
+        eventos: List<Evento>,
+        requerimientos: List<Requerimiento>,
+        solicitudes: List<SolicitudEspacio>,
+        archivos: List<Archivo>
+    ) {
+        db.withTransaction {
+            if (dao.totalPendientes() > 0) return@withTransaction
+            val motivosLocales = dao.solicitudesUnaVez().associate { it.id to it.motivoRechazo }
+            dao.borrarEventos()
+            dao.guardarEventos(eventos)
+            dao.borrarRequerimientos()
+            dao.guardarRequerimientos(requerimientos)
+            dao.borrarSolicitudes()
+            dao.guardarSolicitudes(
+                solicitudes.map { s ->
+                    if (s.estado == EstadoSolicitud.RECHAZADA && s.motivoRechazo == null) {
+                        s.copy(motivoRechazo = motivosLocales[s.id])
+                    } else s
+                }
             )
+            dao.borrarArchivos()
+            dao.guardarArchivos(archivos)
+            idsRemotos.clear()
+        }
+    }
+
+    /** Envía una operación pendiente al backend según su tipo. */
+    private suspend fun enviar(p: Pendiente): Envio {
+        return try {
+            val d = JSONObject(p.datos)
+            // Un id negativo es temporal: se traduce al id real si el servidor ya lo confirmó.
+            fun idReal(clave: String): Long? = d.getLong(clave).let { if (it >= 0) it else idsRemotos[it] }
+            val sinOrigen = Envio.Enviada // el elemento original no llegó al servidor: no hay nada que enviar
+
+            val resultado: Result<Any?> = when (p.tipo) {
+                Pendiente.EVENTO -> ApiClient.crearEvento(
+                    d.getString("titulo"), d.getString("descripcion"),
+                    LocalDate.parse(d.getString("fecha")), Prioridad.valueOf(d.getString("prioridad")),
+                    d.getLong("usuarioId")
+                )
+                Pendiente.REQ_CREAR -> ApiClient.crearRequerimiento(
+                    d.getString("titulo"), d.getString("descripcion"),
+                    Prioridad.valueOf(d.getString("prioridad")), d.getLong("usuarioId")
+                ).onSuccess { idsRemotos[p.localId] = it.id }
+                Pendiente.REQ_MARCAR -> {
+                    val id = idReal("id") ?: return sinOrigen
+                    ApiClient.marcarRequerimiento(id, d.getBoolean("completado"))
+                }
+                Pendiente.SOL_CREAR -> ApiClient.crearSolicitud(
+                    Espacio.valueOf(d.getString("espacio")), d.getLong("usuarioId"),
+                    Ciclo.valueOf(d.getString("ciclo")), LocalDate.parse(d.getString("fecha")),
+                    LocalTime.parse(d.getString("inicio")), LocalTime.parse(d.getString("fin")),
+                    d.getString("motivo"), d.getBoolean("flexible")
+                ).onSuccess { idsRemotos[p.localId] = it.id }
+                Pendiente.SOL_APROBAR -> {
+                    val id = idReal("id") ?: return sinOrigen
+                    ApiClient.aprobarSolicitud(id)
+                }
+                Pendiente.SOL_RECHAZAR -> {
+                    val id = idReal("id") ?: return sinOrigen
+                    ApiClient.rechazarSolicitud(id, d.getString("motivo"))
+                }
+                Pendiente.ARCH_REGISTRAR -> ApiClient.registrarArchivo(
+                    d.getLong("usuarioId"), d.getString("nombre"),
+                    d.getString("nombreInterno"), d.getLong("tamanoBytes")
+                ).onSuccess { idsRemotos[p.localId] = it.id }
+                Pendiente.ARCH_ELIMINAR -> {
+                    val id = idReal("id") ?: return sinOrigen
+                    ApiClient.eliminarArchivo(id)
+                }
+                else -> return Envio.Rechazada("Operación desconocida (${p.tipo}).")
+            }
+
+            resultado.fold(
+                onSuccess = { Envio.Enviada },
+                onFailure = {
+                    if (it is SinConexionException) Envio.SinRed
+                    else Envio.Rechazada(it.message ?: "El servidor rechazó el cambio.")
+                }
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Envio.Rechazada("No se pudo leer un cambio pendiente.")
+        }
+    }
+
+    /** Si el servidor rechaza el registro de una foto, se borra el archivo que había quedado en el teléfono. */
+    private suspend fun descartarLocal(p: Pendiente) {
+        if (p.tipo != Pendiente.ARCH_REGISTRAR) return
+        val nombre = runCatching { JSONObject(p.datos).getString("nombreInterno") }.getOrNull() ?: return
+        withContext(Dispatchers.IO) {
+            File(AlmacenArchivos.carpeta(getApplication<Application>()), nombre).delete()
+        }
+    }
+
+    private fun idTemporal(): Long {
+        ultimoTemporal = minOf(-System.currentTimeMillis(), ultimoTemporal - 1)
+        return ultimoTemporal
+    }
+
+    /**
+     * Guarda el cambio en la copia local y en la cola y luego intenta enviarlo.
+     */
+    private fun registrarOperacion(
+        onResultado: (String?) -> Unit,
+        pendiente: Pendiente,
+        aplicarLocal: suspend () -> Unit
+    ) {
+        viewModelScope.launch {
+            val id = db.withTransaction {
+                aplicarLocal()
+                dao.encolar(pendiente)
+            }
+            onResultado(sincronizarAhora()[id])
         }
     }
 
@@ -169,7 +375,7 @@ class TicketViewModel(application: Application) : AndroidViewModel(application) 
         val anio = LocalDate.now().year
         val mapa = LinkedHashMap<LocalDate, String>()
         for (a in listOf(anio, anio + 1)) ApiExterna.feriados(a).onSuccess { mapa.putAll(it) }
-        feriados.value = mapa
+        if (mapa.isNotEmpty()) feriados.value = mapa
         ApiExterna.clima().onSuccess { clima.value = it }
     }
 
@@ -193,7 +399,7 @@ class TicketViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** onResultado recibe un mensaje de error o null si la sesion ya se inicio */
+    /** onResultado recibe un mensaje de error o null si la sesion ya se inicio. Iniciar sesión requiere conexión. */
     fun iniciarSesion(correo: String, clave: String, onResultado: (String?) -> Unit) {
         viewModelScope.launch {
             val res = ApiClient.login(correo.trim().lowercase(), clave)
@@ -210,14 +416,11 @@ class TicketViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /** Cierra la sesión. La copia local y los cambios pendientes se conservan para no perder datos. */
     fun cerrarSesion() {
         prefs.edit().clear().apply()
         sesion.value = Sesion.SinSesion
         estadoServidor.value = EstadoServidor.Desconocido
-        _eventos.value = emptyList()
-        _requerimientos.value = emptyList()
-        _solicitudes.value = emptyList()
-        _archivos.value = emptyList()
     }
 
     // ---- Eventos y requerimientos ----
@@ -231,19 +434,48 @@ class TicketViewModel(application: Application) : AndroidViewModel(application) 
         onResultado: (String?) -> Unit
     ) {
         val usuario = usuarioActual ?: return onResultado("Debes iniciar sesión.")
-        conServidor(onResultado) {
-            ApiClient.crearEvento(titulo.trim(), descripcion.trim(), fecha, prioridad, usuario.id)
+        val temporal = idTemporal()
+        val datos = JSONObject()
+            .put("titulo", titulo.trim())
+            .put("descripcion", descripcion.trim())
+            .put("fecha", fecha.toString())
+            .put("prioridad", prioridad.name)
+            .put("usuarioId", usuario.id)
+        registrarOperacion(onResultado, Pendiente(tipo = Pendiente.EVENTO, datos = datos.toString(), localId = temporal)) {
+            dao.guardarEvento(
+                Evento(
+                    id = temporal, titulo = titulo.trim(), descripcion = descripcion.trim(),
+                    fecha = fecha, prioridad = prioridad, responsable = usuario.nombre
+                )
+            )
         }
     }
 
     fun agregarRequerimiento(titulo: String, descripcion: String, prioridad: Prioridad, encargado: String) {
         val usuario = usuarioActual ?: return
-        conServidor({}) { ApiClient.crearRequerimiento(titulo.trim(), descripcion.trim(), prioridad, usuario.id) }
+        val temporal = idTemporal()
+        val datos = JSONObject()
+            .put("titulo", titulo.trim())
+            .put("descripcion", descripcion.trim())
+            .put("prioridad", prioridad.name)
+            .put("usuarioId", usuario.id)
+        registrarOperacion({}, Pendiente(tipo = Pendiente.REQ_CREAR, datos = datos.toString(), localId = temporal)) {
+            dao.guardarRequerimiento(
+                Requerimiento(
+                    id = temporal, titulo = titulo.trim(), descripcion = descripcion.trim(),
+                    prioridad = prioridad, encargado = usuario.nombre
+                )
+            )
+        }
     }
 
     fun alternarRequerimiento(id: Long) {
         val actual = requerimientos.value.firstOrNull { it.id == id } ?: return
-        conServidor({}) { ApiClient.marcarRequerimiento(id, !actual.completado) }
+        val nuevo = !actual.completado
+        val datos = JSONObject().put("id", id).put("completado", nuevo)
+        registrarOperacion({}, Pendiente(tipo = Pendiente.REQ_MARCAR, datos = datos.toString())) {
+            dao.actualizarRequerimiento(actual.copy(completado = nuevo))
+        }
     }
 
     // ---- Solicitud de espacios ----
@@ -266,46 +498,74 @@ class TicketViewModel(application: Application) : AndroidViewModel(application) 
         )
         if (error != null) return onResultado(error)
         if (inicio == null || fin == null) return onResultado("Selecciona el horario.")
-        conServidor(onResultado) {
-            ApiClient.crearSolicitud(espacio, usuario.id, ciclo, fecha, inicio, fin, motivo.trim(), flexible)
+
+        val temporal = idTemporal()
+        val datos = JSONObject()
+            .put("espacio", espacio.name)
+            .put("usuarioId", usuario.id)
+            .put("ciclo", ciclo.name)
+            .put("fecha", fecha.toString())
+            .put("inicio", inicio.toString())
+            .put("fin", fin.toString())
+            .put("motivo", motivo.trim())
+            .put("flexible", flexible)
+        registrarOperacion(onResultado, Pendiente(tipo = Pendiente.SOL_CREAR, datos = datos.toString(), localId = temporal)) {
+            dao.guardarSolicitud(
+                SolicitudEspacio(
+                    id = temporal, espacio = espacio, solicitante = usuario.nombre, ciclo = ciclo,
+                    fecha = fecha, inicio = inicio, fin = fin, motivo = motivo.trim(), flexible = flexible
+                )
+            )
         }
     }
 
-    /** Solo el administrador resuelve solicitudes */
-    fun resolverSolicitud(id: Long, aprobar: Boolean, onResultado: (String?) -> Unit) {
+    /** Solo el administrador resuelve solicitudes. Rechazar exige un motivo. */
+    fun resolverSolicitud(id: Long, aprobar: Boolean, motivo: String? = null, onResultado: (String?) -> Unit) {
         if (usuarioActual?.rol != Rol.ADMINISTRADOR) return onResultado("Solo el administrador puede resolver solicitudes.")
         val solicitud = solicitudes.value.firstOrNull { it.id == id } ?: return onResultado(null)
-        if (aprobar && ReglasSolicitud.hayConflicto(
+        if (!aprobar) {
+            Validaciones.motivoRechazo(motivo.orEmpty())?.let { return onResultado(it) }
+        } else if (ReglasSolicitud.hayConflicto(
                 solicitudes.value, solicitud.espacio, solicitud.fecha, solicitud.inicio, solicitud.fin, excluirId = id
             )
         ) {
             return onResultado("No se puede aprobar: se cruza con otra solicitud aprobada.")
         }
-        conServidor(onResultado) {
-            if (aprobar) ApiClient.aprobarSolicitud(id) else ApiClient.rechazarSolicitud(id)
+
+        val razon = motivo.orEmpty().trim()
+        val datos = JSONObject().put("id", id)
+        if (aprobar) {
+            registrarOperacion(onResultado, Pendiente(tipo = Pendiente.SOL_APROBAR, datos = datos.toString())) {
+                dao.actualizarSolicitud(solicitud.copy(estado = EstadoSolicitud.APROBADA, motivoRechazo = null))
+            }
+        } else {
+            datos.put("motivo", razon)
+            registrarOperacion(onResultado, Pendiente(tipo = Pendiente.SOL_RECHAZAR, datos = datos.toString())) {
+                dao.actualizarSolicitud(solicitud.copy(estado = EstadoSolicitud.RECHAZADA, motivoRechazo = razon))
+            }
         }
     }
 
-// ---- Fotos ----
+    // ---- Fotos ----
 
-    /** Copia la foto a almacenamiento interno y registra datos en el backend */
+    /** Copia la foto al almacenamiento interno (funciona sin conexión) y registra sus datos en el backend */
     fun cargarFoto(uri: Uri, onResultado: (String?) -> Unit) {
         val usuario = usuarioActual ?: return onResultado("Debes iniciar sesión para subir fotos.")
         viewModelScope.launch {
-            val error = try {
-                val local = withContext(Dispatchers.IO) { copiarFoto(uri, usuario) }
-                val res = ApiClient.registrarArchivo(usuario.id, local.nombre, local.nombreInterno, local.tamanoBytes)
-                res.fold(
-                    onSuccess = {
-                        ApiClient.listarArchivos().onSuccess { _archivos.value = it }
-                        null
-                    },
-                    onFailure = { it.message ?: "No se pudo registrar la foto en el servidor." }
-                )
+            val archivo = try {
+                withContext(Dispatchers.IO) { copiarFoto(uri, usuario) }
             } catch (e: FotoInvalida) {
-                e.message
+                return@launch onResultado(e.message)
             }
-            onResultado(error)
+            val temporal = idTemporal()
+            val datos = JSONObject()
+                .put("usuarioId", usuario.id)
+                .put("nombre", archivo.nombre)
+                .put("nombreInterno", archivo.nombreInterno)
+                .put("tamanoBytes", archivo.tamanoBytes)
+            registrarOperacion(onResultado, Pendiente(tipo = Pendiente.ARCH_REGISTRAR, datos = datos.toString(), localId = temporal)) {
+                dao.guardarArchivo(archivo.copy(id = temporal))
+            }
         }
     }
 
@@ -353,11 +613,12 @@ class TicketViewModel(application: Application) : AndroidViewModel(application) 
     fun eliminarArchivo(archivo: Archivo) {
         val usuario = usuarioActual ?: return
         if (usuario.rol != Rol.ADMINISTRADOR && archivo.usuarioId != usuario.id) return
+        val datos = JSONObject().put("id", archivo.id)
         viewModelScope.launch {
-            ApiClient.eliminarArchivo(archivo.id).onSuccess {
-                withContext(Dispatchers.IO) { AlmacenArchivos.archivo(getApplication<Application>(), archivo).delete() }
-                ApiClient.listarArchivos().onSuccess { _archivos.value = it }
-            }
+            withContext(Dispatchers.IO) { AlmacenArchivos.archivo(getApplication<Application>(), archivo).delete() }
+        }
+        registrarOperacion({}, Pendiente(tipo = Pendiente.ARCH_ELIMINAR, datos = datos.toString())) {
+            dao.eliminarArchivo(archivo)
         }
     }
 

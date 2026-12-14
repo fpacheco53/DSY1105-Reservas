@@ -83,6 +83,7 @@ import com.example.dsy1105_reservas.data.ModoTema
 import com.example.dsy1105_reservas.model.Rol
 import com.example.dsy1105_reservas.model.Usuario
 import com.example.dsy1105_reservas.ui.AprobacionesScreen
+import com.example.dsy1105_reservas.ui.AvisoServidor
 import com.example.dsy1105_reservas.ui.DialogoAcerca
 import com.example.dsy1105_reservas.ui.LogoMpaz
 import com.example.dsy1105_reservas.ui.texto
@@ -183,6 +184,8 @@ private fun Contenido(vm: TicketViewModel, usuario: Usuario?) {
     val scope = rememberCoroutineScope()
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(rememberTopAppBarState())
 
+    LaunchedEffect(usuario?.id) { drawerState.snapTo(DrawerValue.Closed) }
+
     ModalNavigationDrawer(
         drawerState = drawerState,
         gesturesEnabled = mostrarMarco,
@@ -202,33 +205,37 @@ private fun Contenido(vm: TicketViewModel, usuario: Usuario?) {
         Scaffold(
             modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
             topBar = {
-                AnimatedVisibility(
-                    visible = mostrarMarco,
-                    enter = fadeIn(tween(250)) + slideInVertically(tween(250)) { -it },
-                    exit = fadeOut(tween(150)) + slideOutVertically(tween(150)) { -it }
-                ) {
-                    CenterAlignedTopAppBar(
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            titleContentColor = MaterialTheme.colorScheme.primary,
-                        ),
-                        title = {
-                            Text(tituloDe(rutaActual), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        },
-                        navigationIcon = {
-                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                                Icon(Icons.Filled.Menu, contentDescription = "Abrir menú")
-                            }
-                        },
-                        actions = {
-                            IconButton(onClick = {
-                                navController.navigate(Rutas.CERRAR_SESION) { launchSingleTop = true }
-                            }) {
-                                Icon(Icons.AutoMirrored.Filled.ExitToApp, contentDescription = "Cerrar sesión")
-                            }
-                        },
-                        scrollBehavior = scrollBehavior
-                    )
+                Column {
+                    AnimatedVisibility(
+                        visible = mostrarMarco,
+                        enter = fadeIn(tween(250)) + slideInVertically(tween(250)) { -it },
+                        exit = fadeOut(tween(150)) + slideOutVertically(tween(150)) { -it }
+                    ) {
+                        CenterAlignedTopAppBar(
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                titleContentColor = MaterialTheme.colorScheme.primary,
+                            ),
+                            title = {
+                                Text(tituloDe(rutaActual), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            },
+                            navigationIcon = {
+                                IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                    Icon(Icons.Filled.Menu, contentDescription = "Abrir menú")
+                                }
+                            },
+                            actions = {
+                                IconButton(onClick = {
+                                    navController.navigate(Rutas.CERRAR_SESION) { launchSingleTop = true }
+                                }) {
+                                    Icon(Icons.AutoMirrored.Filled.ExitToApp, contentDescription = "Cerrar sesión")
+                                }
+                            },
+                            scrollBehavior = scrollBehavior
+                        )
+                    }
+                    // Aviso global: sin conexión, cambios pendientes o errores de sincronización.
+                    if (mostrarMarco) AvisoServidor(vm)
                 }
             },
             bottomBar = {
@@ -300,6 +307,7 @@ private fun Contenido(vm: TicketViewModel, usuario: Usuario?) {
 private fun MenuLateral(vm: TicketViewModel, usuario: Usuario, onCerrarSesion: () -> Unit) {
     val modo by vm.modoTema.collectAsState()
     val estado by vm.estadoServidor.collectAsState()
+    val pendientes by vm.pendientes.collectAsState()
     val oscuro = modo == ModoTema.OSCURO || (modo == ModoTema.SISTEMA && isSystemInDarkTheme())
     var dialogoAcerca by remember { mutableStateOf(false) }
     val sinFondo = ListItemDefaults.colors(containerColor = Color.Transparent)
@@ -355,7 +363,7 @@ private fun MenuLateral(vm: TicketViewModel, usuario: Usuario, onCerrarSesion: (
                 colors = sinFondo,
                 leadingContent = { Icon(Icons.Filled.Dns, contentDescription = null) },
                 headlineContent = { Text("Servidor") },
-                supportingContent = { Text(estado.texto()) },
+                supportingContent = { Text(estado.texto() + if (pendientes > 0) " · $pendientes pendientes" else "") },
                 trailingContent = {
                     IconButton(onClick = vm::sincronizar, enabled = estado != EstadoServidor.Sincronizando) {
                         Icon(Icons.Filled.Refresh, contentDescription = "Sincronizar ahora")

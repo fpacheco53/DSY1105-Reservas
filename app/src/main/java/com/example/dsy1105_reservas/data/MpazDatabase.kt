@@ -35,9 +35,10 @@ class Convertidores {
         Evento::class,
         Requerimiento::class,
         SolicitudEspacio::class,
-        Archivo::class
+        Archivo::class,
+        Pendiente::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 @TypeConverters(Convertidores::class)

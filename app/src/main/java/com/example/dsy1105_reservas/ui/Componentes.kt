@@ -1,6 +1,9 @@
 package com.example.dsy1105_reservas.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.material3.TextButton
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -204,21 +207,45 @@ fun EstadoServidor.texto(): String = when (this) {
     is EstadoServidor.SinConexion -> "Sin conexión"
 }
 
-/** Aviso que aparece solo cuando no hay conexión con los servidor. */
+/**
+ * Aviso global bajo la barra superior.
+ */
 @Composable
 fun AvisoServidor(vm: TicketViewModel, modifier: Modifier = Modifier) {
     val estado by vm.estadoServidor.collectAsState()
-    AnimatedVisibility(visible = estado is EstadoServidor.SinConexion) {
+    val pendientes by vm.pendientes.collectAsState()
+    val avisos by vm.avisos.collectAsState()
+    val sinConexion = estado is EstadoServidor.SinConexion
+
+    AnimatedVisibility(visible = sinConexion || pendientes > 0 || avisos.isNotEmpty()) {
         Card(
-            modifier = modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
-        ) {
-            Text(
-                "Sin conexión con el servidor. Se muestran los últimos datos descargados.",
-                modifier = Modifier.padding(12.dp),
-                color = MaterialTheme.colorScheme.onErrorContainer,
-                style = MaterialTheme.typography.bodySmall
+            modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = if (avisos.isNotEmpty()) MaterialTheme.colorScheme.errorContainer
+                else MaterialTheme.colorScheme.tertiaryContainer
             )
+        ) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (sinConexion) {
+                    Text(
+                        "Sin conexión con el servidor. Puedes seguir trabajando: los cambios se guardan en el teléfono.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                if (pendientes > 0) {
+                    Text(
+                        if (pendientes == 1) "1 cambio pendiente de enviar. Se enviará al volver la conexión."
+                        else "$pendientes cambios pendientes de enviar. Se enviarán al volver la conexión.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                avisos.forEach {
+                    Text("El servidor no aceptó un cambio: $it", style = MaterialTheme.typography.bodySmall)
+                }
+                if (avisos.isNotEmpty()) {
+                    TextButton(onClick = vm::descartarAvisos) { Text("Entendido") }
+                }
+            }
         }
     }
 }

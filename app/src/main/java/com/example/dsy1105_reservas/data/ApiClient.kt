@@ -20,6 +20,9 @@ import java.net.URL
 import java.time.LocalDate
 import java.time.LocalTime
 
+/** El teléfono no pudo hablar con el servidor (modo avión, sin red o tiempo agotado). */
+class SinConexionException(causa: Throwable) : IOException("No se pudo conectar con el servidor.", causa)
+
 object ApiClient {
 
     private const val BASE_URL = "https://mpaz-backend.onrender.com/api"
@@ -55,16 +58,27 @@ object ApiClient {
                     401 -> "Correo o contraseña incorrectos."
                     403 -> "No tienes permisos para realizar esta acción."
                     404 -> "Recurso no encontrado."
-                    409 -> "Conflicto con los datos existentes."
-                    else -> text.ifBlank { "Error del servidor ($code)." }
+                    409 -> mensajeServidor(text, "Conflicto con los datos existentes.")
+                    else -> mensajeServidor(text, "Error del servidor ($code).")
                 }
                 Result.failure(IOException(msg))
             }
         } catch (e: Exception) {
-            Result.failure(IOException("No se pudo conectar con el servidor.", e))
+            Result.failure(SinConexionException(e))
         } finally {
             conn?.disconnect()
         }
+    }
+
+    /** Usa el mensaje que envía el backend y si no hay, el texto por defecto. */
+    private fun mensajeServidor(texto: String, porDefecto: String): String {
+        val limpio = texto.trim()
+        if (limpio.isEmpty() || limpio.startsWith("<")) return porDefecto
+        val extraido = runCatching {
+            val o = JSONObject(limpio)
+            o.optString("message").ifBlank { o.optString("error") }
+        }.getOrNull().orEmpty()
+        return extraido.ifBlank { if (limpio.startsWith("{")) porDefecto else limpio.take(200) }
     }
 
     // ---- Usuarios ----
@@ -75,20 +89,20 @@ object ApiClient {
             .put("correo", correo)
             .put("rol", rol.name)
             .put("clave", clave)
-        return request("POST", "/usuarios/registro", body).map { parseUsuario(JSONObject(it)) }
+        return request("POST", "/usuarios/registro", body).mapCatching { parseUsuario(JSONObject(it)) }
     }
 
     suspend fun login(correo: String, clave: String): Result<Usuario> {
         val body = JSONObject()
             .put("correo", correo)
             .put("clave", clave)
-        return request("POST", "/usuarios/login", body).map { parseUsuario(JSONObject(it)) }
+        return request("POST", "/usuarios/login", body).mapCatching { parseUsuario(JSONObject(it)) }
     }
 
     // ---- Eventos ----
 
     suspend fun listarEventos(): Result<List<Evento>> =
-        request("GET", "/eventos").map { text ->
+        request("GET", "/eventos").mapCatching { text ->
             val arr = JSONArray(text)
             List(arr.length()) { i -> parseEvento(arr.getJSONObject(i)) }
         }
@@ -106,13 +120,13 @@ object ApiClient {
             .put("fecha", fecha.toString())
             .put("prioridad", prioridad.name)
             .put("responsableId", responsableId)
-        return request("POST", "/eventos", body).map { parseEvento(JSONObject(it)) }
+        return request("POST", "/eventos", body).mapCatching { parseEvento(JSONObject(it)) }
     }
 
     // ---- Requerimientos ----
 
     suspend fun listarRequerimientosPendientes(): Result<List<Requerimiento>> =
-        request("GET", "/requerimientos/pendientes").map { text ->
+        request("GET", "/requerimientos/pendientes").mapCatching { text ->
             val arr = JSONArray(text)
             List(arr.length()) { i -> parseRequerimiento(arr.getJSONObject(i)) }
         }
@@ -128,17 +142,17 @@ object ApiClient {
             .put("descripcion", descripcion)
             .put("prioridad", prioridad.name)
             .put("encargadoId", encargadoId)
-        return request("POST", "/requerimientos", body).map { parseRequerimiento(JSONObject(it)) }
+        return request("POST", "/requerimientos", body).mapCatching { parseRequerimiento(JSONObject(it)) }
     }
 
     suspend fun marcarRequerimiento(id: Long, completado: Boolean): Result<Requerimiento> =
         request("PATCH", "/requerimientos/$id/completado?completado=$completado")
-            .map { parseRequerimiento(JSONObject(it)) }
+            .mapCatching { parseRequerimiento(JSONObject(it)) }
 
     // ---- Solicitudes ----
 
     suspend fun listarSolicitudes(): Result<List<SolicitudEspacio>> =
-        request("GET", "/solicitudes").map { text ->
+        request("GET", "/solicitudes").mapCatching { text ->
             val arr = JSONArray(text)
             List(arr.length()) { i -> parseSolicitud(arr.getJSONObject(i)) }
         }
@@ -162,19 +176,21 @@ object ApiClient {
             .put("fin", fin.toString())
             .put("motivo", motivo)
             .put("flexible", flexible)
-        return request("POST", "/solicitudes", body).map { parseSolicitud(JSONObject(it)) }
+        return request("POST", "/solicitudes", body).mapCatching { parseSolicitud(JSONObject(it)) }
     }
 
     suspend fun aprobarSolicitud(id: Long): Result<SolicitudEspacio> =
-        request("PATCH", "/solicitudes/$id/aprobar").map { parseSolicitud(JSONObject(it)) }
+        request("PATCH", "/solicitudes/$id/aprobar").mapCatching { parseSolicitud(JSONObject(it)) }
 
-    suspend fun rechazarSolicitud(id: Long): Result<SolicitudEspacio> =
-        request("PATCH", "/solicitudes/$id/rechazar").map { parseSolicitud(JSONObject(it)) }
+    /** El motivo es obligatorio: se envía en el cuerpo {"motivo": "..."} */
+    suspend fun rechazarSolicitud(id: Long, motivo: String): Result<SolicitudEspacio> =
+        request("PATCH", "/solicitudes/$id/rechazar", JSONObject().put("motivo", motivo))
+            .mapCatching { parseSolicitud(JSONObject(it)) }
 
     // ---- Archivos ----
 
     suspend fun listarArchivos(): Result<List<Archivo>> =
-        request("GET", "/archivos").map { text ->
+        request("GET", "/archivos").mapCatching { text ->
             val arr = JSONArray(text)
             List(arr.length()) { i -> parseArchivo(arr.getJSONObject(i)) }
         }
@@ -190,11 +206,11 @@ object ApiClient {
             .put("nombre", nombre)
             .put("nombreInterno", nombreInterno)
             .put("tamanoBytes", tamanoBytes)
-        return request("POST", "/archivos", body).map { parseArchivo(JSONObject(it)) }
+        return request("POST", "/archivos", body).mapCatching { parseArchivo(JSONObject(it)) }
     }
 
     suspend fun eliminarArchivo(id: Long): Result<Unit> =
-        request("DELETE", "/archivos/$id").map { }
+        request("DELETE", "/archivos/$id").mapCatching { }
 
     // ---- Parsers ----
 
@@ -235,7 +251,8 @@ object ApiClient {
         fin = LocalTime.parse(o.getString("fin")),
         motivo = o.getString("motivo"),
         flexible = o.getBoolean("flexible"),
-        estado = EstadoSolicitud.valueOf(o.getString("estado"))
+        estado = EstadoSolicitud.valueOf(o.getString("estado")),
+        motivoRechazo = if (o.isNull("motivoRechazo")) null else o.getString("motivoRechazo").ifBlank { null }
     )
 
     private fun parseArchivo(o: JSONObject) = Archivo(

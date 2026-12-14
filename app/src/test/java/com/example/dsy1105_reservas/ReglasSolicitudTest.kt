@@ -71,10 +71,11 @@ class ReglasSolicitudTest {
         assertNotNull(validar(inicio = LocalTime.of(13, 30), fin = LocalTime.of(14, 15), flexible = true))
 
     @Test
-    @DisplayName("En horario de clases la duración debe ser de un bloque; fuera de clases es flexible")
+    @DisplayName("En horario de clases se aceptan bloques completos; fuera de clases la duración es libre")
     fun duracionBloque() {
-        assertNotNull(validar(fin = LocalTime.of(10, 30), flexible = false))
-        assertNull(validar(fin = LocalTime.of(10, 30), flexible = true))
+        assertNull(validar(fin = LocalTime.of(10, 30), flexible = false), "2 bloques seguidos son válidos")
+        assertNotNull(validar(fin = LocalTime.of(10, 0), flexible = false), "10:00 no termina un bloque")
+        assertNull(validar(fin = LocalTime.of(10, 0), flexible = true))
     }
 
     @Test

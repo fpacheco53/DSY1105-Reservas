@@ -18,6 +18,9 @@ object HorarioEscolar {
     val ALMUERZO_FIN: LocalTime = LocalTime.of(14, 0)
     const val MINUTOS_BLOQUE = 45L
 
+    /** Máximo de bloques seguidos por solicitud. */
+    const val MAX_BLOQUES = 4
+
     fun esDiaHabil(fecha: LocalDate): Boolean = cierre(fecha.dayOfWeek) != null
 
     fun cierre(dia: DayOfWeek): LocalTime? = when (dia) {
@@ -42,6 +45,26 @@ object HorarioEscolar {
             inicio = fin
         }
         return resultado
+    }
+
+    fun bloquesDesde(dia: DayOfWeek, inicial: Bloque, cantidad: Int): List<Bloque>? {
+        if (cantidad !in 1..MAX_BLOQUES) return null
+        val todos = bloques(dia)
+        val i = todos.indexOfFirst { it.numero == inicial.numero }
+        if (i < 0 || i + cantidad > todos.size) return null
+        val tramo = todos.subList(i, i + cantidad)
+        val seguidos = tramo.zipWithNext().all { (a, b) -> a.fin == b.inicio }
+        return if (seguidos) tramo else null
+    }
+
+    /** Bloques seguidos que cubren exactamente de 1 a 4 */
+    fun bloquesEnRango(dia: DayOfWeek, inicio: LocalTime, fin: LocalTime): List<Bloque>? {
+        val primero = bloques(dia).firstOrNull { it.inicio == inicio } ?: return null
+        for (cantidad in 1..MAX_BLOQUES) {
+            val tramo = bloquesDesde(dia, primero, cantidad) ?: return null
+            if (tramo.last().fin == fin) return tramo
+        }
+        return null
     }
 
     /** Validacion rango de horario. */

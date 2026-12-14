@@ -1,6 +1,5 @@
 package com.example.dsy1105_reservas.model
 
-import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalTime
 
@@ -44,8 +43,9 @@ object ReglasSolicitud {
         if (!HorarioEscolar.dentroDeHorario(fecha.dayOfWeek, inicio, fin)) {
             return "El horario queda fuera de la jornada o invade el almuerzo."
         }
-        if (!flexible && Duration.between(inicio, fin).toMinutes() != HorarioEscolar.MINUTOS_BLOQUE) {
-            return "Las solicitudes en horario de clases deben ser de ${HorarioEscolar.MINUTOS_BLOQUE} minutos."
+        if (!flexible && HorarioEscolar.bloquesEnRango(fecha.dayOfWeek, inicio, fin) == null) {
+            return "En horario de clases debes elegir de 1 a ${HorarioEscolar.MAX_BLOQUES} bloques seguidos de " +
+                "${HorarioEscolar.MINUTOS_BLOQUE} minutos."
         }
         if (hayConflicto(existentes, espacio, fecha, inicio, fin)) {
             return "El espacio ya tiene una solicitud aprobada que se cruza con ese horario."

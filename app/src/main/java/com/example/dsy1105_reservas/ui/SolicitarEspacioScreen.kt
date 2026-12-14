@@ -42,7 +42,7 @@ import kotlin.math.roundToInt
 
 /**
  * Formulario de solicitud de espacios.
- * - En horario de clases: bloque fijo de 45 minutos.
+ * - En horario de clases: uno o varios bloques seguidos de 45 minutos.
  * - Fuera de clases: horario flexible.
  * Los feriados (Nager.Date) se omiten y, para la cancha, se muestra el pronóstico (Open-Meteo).
  */
@@ -60,6 +60,7 @@ fun SolicitarEspacioScreen(vm: TicketViewModel, innerPadding: PaddingValues) {
     var fecha by remember { mutableStateOf(fechas.first()) }
     var flexible by remember { mutableStateOf(false) }
     var bloque by remember { mutableStateOf<Bloque?>(null) }
+    var cantidad by remember { mutableStateOf(2) }
     var inicioLibre by remember { mutableStateOf<LocalTime?>(null) }
     var duracion by remember { mutableStateOf(30) }
     var solicitante by remember { mutableStateOf(vm.usuarioActual?.nombre.orEmpty()) }
@@ -115,7 +116,7 @@ fun SolicitarEspacioScreen(vm: TicketViewModel, innerPadding: PaddingValues) {
             FilterChip(
                 selected = !flexible,
                 onClick = { flexible = false },
-                label = { Text("En clases (45 min)") }
+                label = { Text("En clases (bloques de 45 min)") }
             )
             FilterChip(
                 selected = flexible,
@@ -127,11 +128,29 @@ fun SolicitarEspacioScreen(vm: TicketViewModel, innerPadding: PaddingValues) {
         if (!flexible) {
             val bloques = HorarioEscolar.bloques(fecha.dayOfWeek)
             Selector(
-                "Bloque", bloque, bloques,
+                "Bloque inicial", bloque, bloques,
                 { "${it.numero}: ${it.inicio.texto()} - ${it.fin.texto()}" },
                 { bloque = it },
                 Modifier.fillMaxWidth()
             )
+            Selector(
+                "Cantidad de bloques", cantidad, (1..HorarioEscolar.MAX_BLOQUES).toList(),
+                { textoCantidad(it) }, { cantidad = it }, Modifier.fillMaxWidth()
+            )
+            val tramo = bloque?.let { HorarioEscolar.bloquesDesde(fecha.dayOfWeek, it, cantidad) }
+            when {
+                bloque == null -> Text("Elige el bloque en que empieza la reserva.", style = MaterialTheme.typography.bodySmall)
+                tramo == null -> Text(
+                    "Desde ese bloque no hay ${textoCantidad(cantidad).lowercase()} seguidos (lo impide el almuerzo o el cierre).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+                else -> Text(
+                    "Reserva: ${tramo.first().inicio.texto()} - ${tramo.last().fin.texto()} " +
+                        "(bloques ${tramo.first().numero} a ${tramo.last().numero})",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
         } else {
             Selector(
                 "Hora de inicio", inicioLibre, HorarioEscolar.iniciosFlexibles(fecha.dayOfWeek),
@@ -157,25 +176,45 @@ fun SolicitarEspacioScreen(vm: TicketViewModel, innerPadding: PaddingValues) {
             enabled = !enviando,
             onClick = {
                 intento = true
-                val inicio = if (flexible) inicioLibre else bloque?.inicio
-                val fin = if (flexible) inicioLibre?.plusMinutes(duracion.toLong()) else bloque?.fin
-                enviando = true
-                vm.enviarSolicitud(espacio, solicitante, ciclo, fecha, inicio, fin, motivo, flexible) { error ->
-                    enviando = false
-                    exito = error == null
-                    mensaje = error ?: "Solicitud enviada. Queda pendiente de aprobación."
-                    if (exito) {
-                        motivo = ""
-                        bloque = null
-                        inicioLibre = null
-                        intento = false
+                val tramo = if (flexible) null else bloque?.let { HorarioEscolar.bloquesDesde(fecha.dayOfWeek, it, cantidad) }
+                if (!flexible && bloque != null && tramo == null) {
+                    exito = false
+                    mensaje = "Desde ese bloque no hay ${textoCantidad(cantidad).lowercase()} seguidos."
+                } else {
+                    val inicio = if (flexible) inicioLibre else tramo?.first()?.inicio
+                    val fin = if (flexible) inicioLibre?.plusMinutes(duracion.toLong()) else tramo?.last()?.fin
+                    enviando = true
+                    vm.enviarSolicitud(espacio, solicitante, ciclo, fecha, inicio, fin, motivo, flexible) { error ->
+                        enviando = false
+                        exito = error == null
+                        mensaje = error ?: "Solicitud registrada. Queda pendiente de aprobación (si no hay conexión, se enviará al volver la red)."
+                        if (exito) {
+                            motivo = ""
+                            bloque = null
+                            inicioLibre = null
+                            intento = false
+                        }
                     }
                 }
             }
         ) {
             if (enviando) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) else Text("Enviar solicitud")
         }
+
+        val todas by vm.solicitudes.collectAsState()
+        val nombre = vm.usuarioActual?.nombre.orEmpty()
+        val mias = todas.filter { it.solicitante.equals(nombre, ignoreCase = true) }.sortedByDescending { it.id }.take(10)
+        if (mias.isNotEmpty()) {
+            Text("Mis solicitudes", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp))
+            mias.forEach { TarjetaSolicitud(it) }
+        }
     }
+}
+
+private fun textoCantidad(n: Int): String = when (n) {
+    1 -> "1 bloque (45 min)"
+    2 -> "2 bloques (90 min, clase completa)"
+    else -> "$n bloques (${n * HorarioEscolar.MINUTOS_BLOQUE} min)"
 }
 
 /** Pronóstico del día elegido; advierte si es probable que llueva. */

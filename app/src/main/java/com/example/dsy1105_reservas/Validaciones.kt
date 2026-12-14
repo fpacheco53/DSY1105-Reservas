@@ -20,6 +20,13 @@ object Validaciones {
         else -> null
     }
 
+    /** El administrador debe explicar por qué rechaza una solicitud. */
+    fun motivoRechazo(valor: String): String? = when {
+        valor.isBlank() -> "Debes indicar el motivo del rechazo."
+        valor.trim().length < 5 -> "Explica el motivo con al menos 5 caracteres."
+        else -> null
+    }
+
     /** Iniciar sesión */
     fun claveLogin(valor: String): String? =
         if (valor.isEmpty()) "Ingresa tu contraseña." else null

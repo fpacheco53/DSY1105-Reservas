@@ -53,7 +53,6 @@ fun EventosScreen(vm: TicketViewModel, innerPadding: PaddingValues) {
             ),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            item { AvisoServidor(vm) }
             if (eventos.isEmpty()) {
                 item { Text("Aún no hay eventos registrados. Usa el botón + para agregar el primero.") }
             }

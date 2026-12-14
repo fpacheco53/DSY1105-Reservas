@@ -81,7 +81,8 @@ data class SolicitudEspacio(
     val fin: LocalTime,
     val motivo: String,
     val flexible: Boolean,
-    val estado: EstadoSolicitud = EstadoSolicitud.PENDIENTE
+    val estado: EstadoSolicitud = EstadoSolicitud.PENDIENTE,
+    val motivoRechazo: String? = null
 )
 
 /**
